@@ -372,7 +372,6 @@ pub struct SuperLightCoderApp {
     pub word_wrap: bool,
     pub win_config: crate::window_state::WindowConfig,
     pub last_backup_time: Option<Instant>,
-    pub preserve_foreign_backup: bool,
 }
 
 impl SuperLightCoderApp {
@@ -418,28 +417,38 @@ impl SuperLightCoderApp {
             word_wrap,
             win_config,
             last_backup_time: None,
-            preserve_foreign_backup: false,
         };
 
-        let backup = crate::window_state::load_session_backup();
-
         if let Some(req_path) = cli_file {
-            if let Some(b) = backup {
-                if b.file_path
-                    .as_deref()
-                    .is_some_and(|bp| paths_match(&req_path, bp))
-                {
-                    app.restore_session_backup(b);
-                } else {
-                    app.preserve_foreign_backup = true;
-                    app.load_file(req_path);
-                    app.set_status("Arquivo aberto (há alterações não salvas de outra sessão no backup)");
+            let other_count = crate::window_state::count_other_session_backups(Some(&req_path));
+            if let Some(b) = crate::window_state::load_session_backup_for_path(&req_path) {
+                app.restore_session_backup(b);
+                if other_count > 0 {
+                    app.set_status(format!(
+                        "Sessão anterior restaurada ({} outro(s) backup(s) pendente(s))",
+                        other_count
+                    ));
                 }
             } else {
-                app.load_file(req_path);
+                app.load_file(req_path.clone());
+                if app.file_path.is_some() && other_count > 0 {
+                    app.set_status(format!(
+                        "Arquivo aberto: {} ({} outro(s) backup(s) pendente(s))",
+                        req_path.display(),
+                        other_count
+                    ));
+                }
             }
-        } else if let Some(b) = backup {
+        } else if let Some(b) = crate::window_state::load_session_backup() {
             app.restore_session_backup(b);
+            let other_count =
+                crate::window_state::count_other_session_backups(app.file_path.as_deref());
+            if other_count > 0 {
+                app.set_status(format!(
+                    "Sessão anterior restaurada ({} outro(s) backup(s) pendente(s))",
+                    other_count
+                ));
+            }
         } else if app.win_config.reopen_last_file {
             if let Some(last) = app.win_config.last_file.clone().filter(|p| p.is_file()) {
                 app.load_file(last);
@@ -460,7 +469,6 @@ impl SuperLightCoderApp {
         };
         crate::window_state::save_session_backup(&backup);
         self.last_backup_time = Some(Instant::now());
-        self.preserve_foreign_backup = false;
     }
 
     pub fn restore_session_backup(&mut self, backup: crate::window_state::SessionBackup) {
@@ -478,7 +486,6 @@ impl SuperLightCoderApp {
         self.request_cursor_sync = true;
         self.history.clear();
         self.last_backup_time = Some(Instant::now());
-        self.preserve_foreign_backup = false;
         self.set_status("Sessão anterior restaurada (alterações não salvas)");
     }
 
@@ -487,6 +494,12 @@ impl SuperLightCoderApp {
     }
 
     pub fn load_file(&mut self, path: PathBuf) {
+        if let Some(backup) = crate::window_state::load_session_backup_for_path(&path) {
+            self.restore_session_backup(backup);
+            self.win_config.last_file = Some(path);
+            crate::window_state::save_window_state(&self.win_config);
+            return;
+        }
         match std::fs::read(&path) {
             Ok(bytes) => {
                 let content = String::from_utf8_lossy(&bytes).to_string();
@@ -602,9 +615,8 @@ impl SuperLightCoderApp {
                     self.is_modified = false;
                     self.win_config.last_file = Some(path.clone());
                     crate::window_state::save_window_state(&self.win_config);
-                    crate::window_state::clear_session_backup();
+                    crate::window_state::clear_session_backup_for_path(Some(&path));
                     self.last_backup_time = None;
-                    self.preserve_foreign_backup = false;
                     self.set_status(format!("Arquivo salvo: {}", path.display()));
                 }
                 Err(e) => {
@@ -636,14 +648,15 @@ impl SuperLightCoderApp {
 
             match std::fs::write(&new_path, to_write) {
                 Ok(_) => {
+                    let prev_path = self.file_path.clone();
                     self.language = Language::from_path(&new_path);
                     self.file_path = Some(new_path.clone());
                     self.is_modified = false;
                     self.win_config.last_file = Some(new_path.clone());
                     crate::window_state::save_window_state(&self.win_config);
-                    crate::window_state::clear_session_backup();
+                    crate::window_state::clear_session_backup_for_path(prev_path.as_deref());
+                    crate::window_state::clear_session_backup_for_path(Some(&new_path));
                     self.last_backup_time = None;
-                    self.preserve_foreign_backup = false;
                     self.set_status(format!("Arquivo salvo como: {}", new_path.display()));
                 }
                 Err(e) => {
@@ -1292,9 +1305,10 @@ impl SuperLightCoderApp {
                         if ui.button("Não Salvar").clicked() {
                             self.show_unsaved_dialog = false;
                             self.is_modified = false;
-                            crate::window_state::clear_session_backup();
+                            crate::window_state::clear_session_backup_for_path(
+                                self.file_path.as_deref(),
+                            );
                             self.last_backup_time = None;
-                            self.preserve_foreign_backup = false;
                             let action = self.pending_action.take();
                             self.execute_pending_action(action);
                         }
@@ -1795,8 +1809,8 @@ impl eframe::App for SuperLightCoderApp {
             crate::window_state::save_window_state(&self.win_config);
             if self.is_modified {
                 self.save_session_backup();
-            } else if !self.preserve_foreign_backup {
-                crate::window_state::clear_session_backup();
+            } else {
+                crate::window_state::clear_session_backup_for_path(self.file_path.as_deref());
             }
         }
 
@@ -2611,6 +2625,7 @@ fn galley_col_from_x(galley: &egui::Galley, line: usize, rel: egui::Vec2, char_w
     }
 }
 
+#[cfg(test)]
 fn paths_match(a: &std::path::Path, b: &std::path::Path) -> bool {
     if a == b {
         return true;
