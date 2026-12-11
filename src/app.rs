@@ -9,7 +9,6 @@ use crate::theme::{ThemeColors, ThemeMode};
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum PendingAction {
-    CloseWindow,
     NewFile,
     OpenFile,
     OpenPath(PathBuf),
@@ -366,15 +365,18 @@ pub struct SuperLightCoderApp {
     pub multi_sel: MultiSelectionState,
     pub history: HistoryState,
     pub request_select_all: bool,
+    pub request_cursor_sync: bool,
 
     pub status_message: Option<(String, Instant)>,
     pub context_menu_active: bool,
     pub word_wrap: bool,
     pub win_config: crate::window_state::WindowConfig,
+    pub last_backup_time: Option<Instant>,
+    pub preserve_foreign_backup: bool,
 }
 
 impl SuperLightCoderApp {
-    pub fn new(initial_file: Option<PathBuf>, win_config: crate::window_state::WindowConfig) -> Self {
+    pub fn new(cli_file: Option<PathBuf>, win_config: crate::window_state::WindowConfig) -> Self {
         let current_folder = std::env::current_dir().ok();
         let folder_items = current_folder
             .as_ref()
@@ -409,18 +411,75 @@ impl SuperLightCoderApp {
             multi_sel: MultiSelectionState::default(),
             history: HistoryState::default(),
             request_select_all: false,
+            request_cursor_sync: false,
 
             status_message: None,
             context_menu_active: registry::is_context_menu_registered(),
             word_wrap,
             win_config,
+            last_backup_time: None,
+            preserve_foreign_backup: false,
         };
 
-        if let Some(path) = initial_file {
-            app.load_file(path);
+        let backup = crate::window_state::load_session_backup();
+
+        if let Some(req_path) = cli_file {
+            if let Some(b) = backup {
+                if b.file_path
+                    .as_deref()
+                    .is_some_and(|bp| paths_match(&req_path, bp))
+                {
+                    app.restore_session_backup(b);
+                } else {
+                    app.preserve_foreign_backup = true;
+                    app.load_file(req_path);
+                    app.set_status("Arquivo aberto (há alterações não salvas de outra sessão no backup)");
+                }
+            } else {
+                app.load_file(req_path);
+            }
+        } else if let Some(b) = backup {
+            app.restore_session_backup(b);
+        } else if app.win_config.reopen_last_file {
+            if let Some(last) = app.win_config.last_file.clone().filter(|p| p.is_file()) {
+                app.load_file(last);
+            }
         }
 
         app
+    }
+
+    pub fn save_session_backup(&mut self) {
+        let backup = crate::window_state::SessionBackup {
+            file_path: self.file_path.clone(),
+            cursor_line: self.cursor_line.max(1),
+            cursor_col: self.cursor_col.max(1),
+            crlf: self.crlf,
+            modified: self.is_modified,
+            text: self.text.clone(),
+        };
+        crate::window_state::save_session_backup(&backup);
+        self.last_backup_time = Some(Instant::now());
+        self.preserve_foreign_backup = false;
+    }
+
+    pub fn restore_session_backup(&mut self, backup: crate::window_state::SessionBackup) {
+        self.text = backup.text;
+        self.crlf = backup.crlf;
+        self.file_path = backup.file_path.clone();
+        self.language = backup
+            .file_path
+            .as_ref()
+            .map(|p| Language::from_path(p))
+            .unwrap_or(Language::PlainText);
+        self.is_modified = true;
+        self.cursor_line = backup.cursor_line.max(1);
+        self.cursor_col = backup.cursor_col.max(1);
+        self.request_cursor_sync = true;
+        self.history.clear();
+        self.last_backup_time = Some(Instant::now());
+        self.preserve_foreign_backup = false;
+        self.set_status("Sessão anterior restaurada (alterações não salvas)");
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>) {
@@ -543,6 +602,9 @@ impl SuperLightCoderApp {
                     self.is_modified = false;
                     self.win_config.last_file = Some(path.clone());
                     crate::window_state::save_window_state(&self.win_config);
+                    crate::window_state::clear_session_backup();
+                    self.last_backup_time = None;
+                    self.preserve_foreign_backup = false;
                     self.set_status(format!("Arquivo salvo: {}", path.display()));
                 }
                 Err(e) => {
@@ -579,6 +641,9 @@ impl SuperLightCoderApp {
                     self.is_modified = false;
                     self.win_config.last_file = Some(new_path.clone());
                     crate::window_state::save_window_state(&self.win_config);
+                    crate::window_state::clear_session_backup();
+                    self.last_backup_time = None;
+                    self.preserve_foreign_backup = false;
                     self.set_status(format!("Arquivo salvo como: {}", new_path.display()));
                 }
                 Err(e) => {
@@ -838,11 +903,8 @@ impl SuperLightCoderApp {
         }
     }
 
-    fn execute_pending_action(&mut self, ctx: &egui::Context, action: Option<PendingAction>) {
+    fn execute_pending_action(&mut self, action: Option<PendingAction>) {
         match action {
-            Some(PendingAction::CloseWindow) => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
             Some(PendingAction::NewFile) => {
                 self.new_file();
             }
@@ -1230,8 +1292,11 @@ impl SuperLightCoderApp {
                         if ui.button("Não Salvar").clicked() {
                             self.show_unsaved_dialog = false;
                             self.is_modified = false;
+                            crate::window_state::clear_session_backup();
+                            self.last_backup_time = None;
+                            self.preserve_foreign_backup = false;
                             let action = self.pending_action.take();
-                            self.execute_pending_action(ctx, action);
+                            self.execute_pending_action(action);
                         }
 
                         if ui.button("Salvar").clicked() {
@@ -1239,7 +1304,7 @@ impl SuperLightCoderApp {
                             if !self.is_modified {
                                 self.show_unsaved_dialog = false;
                                 let action = self.pending_action.take();
-                                self.execute_pending_action(ctx, action);
+                                self.execute_pending_action(action);
                             }
                         }
                     });
@@ -1725,13 +1790,24 @@ impl SuperLightCoderApp {
 
 impl eframe::App for SuperLightCoderApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Intercept close request to confirm saving unsaved changes
+        // Hot exit: never show unsaved dialog on close; save session backup if modified
         if ctx.input(|i| i.viewport().close_requested()) {
             crate::window_state::save_window_state(&self.win_config);
-            if self.is_modified && !self.show_unsaved_dialog {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.pending_action = Some(PendingAction::CloseWindow);
-                self.show_unsaved_dialog = true;
+            if self.is_modified {
+                self.save_session_backup();
+            } else if !self.preserve_foreign_backup {
+                crate::window_state::clear_session_backup();
+            }
+        }
+
+        // Periodic backup every 5 seconds while there are unsaved changes
+        if self.is_modified {
+            let should_backup = match self.last_backup_time {
+                None => true,
+                Some(t) => t.elapsed().as_secs() >= 5,
+            };
+            if should_backup {
+                self.save_session_backup();
             }
         }
 
@@ -2190,7 +2266,8 @@ impl eframe::App for SuperLightCoderApp {
                                 state.store(ctx, editor_id);
                             }
 
-                            if self.history.request_cursor_sync {
+                            if self.request_cursor_sync || self.history.request_cursor_sync {
+                                self.request_cursor_sync = false;
                                 self.history.request_cursor_sync = false;
                                 let char_count = self.text.chars().count();
                                 let char_idx = calculate_char_idx(&self.text, self.cursor_line, self.cursor_col).min(char_count);
@@ -2534,6 +2611,26 @@ fn galley_col_from_x(galley: &egui::Galley, line: usize, rel: egui::Vec2, char_w
     }
 }
 
+fn paths_match(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => {
+            #[cfg(windows)]
+            {
+                a.to_string_lossy()
+                    .eq_ignore_ascii_case(&b.to_string_lossy())
+            }
+            #[cfg(not(windows))]
+            {
+                false
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2635,5 +2732,17 @@ mod tests {
         assert!(history.undo_stack.is_empty());
         assert!(history.redo_stack.is_empty());
         assert!(history.last_edit_time.is_none());
+    }
+
+    #[test]
+    fn paths_match_handles_equality_and_windows_case() {
+        let a = std::path::Path::new(r"C:\Projetos\Teste.txt");
+        let b = std::path::Path::new(r"C:\Projetos\Teste.txt");
+        let c = std::path::Path::new(r"c:\projetos\teste.txt");
+        let d = std::path::Path::new(r"C:\Projetos\Outro.txt");
+        assert!(paths_match(a, b));
+        #[cfg(windows)]
+        assert!(paths_match(a, c));
+        assert!(!paths_match(a, d));
     }
 }
