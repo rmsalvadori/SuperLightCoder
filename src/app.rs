@@ -236,7 +236,10 @@ impl MultiSelectionState {
     }
 }
 
-#[derive(Clone, Debug)]
+pub const MAX_HISTORY_STEPS: usize = 1000;
+pub const TYPING_GROUP_MS: u128 = 500;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UndoSnapshot {
     pub text: String,
     pub cursor_line: usize,
@@ -247,72 +250,90 @@ pub struct UndoSnapshot {
 pub struct HistoryState {
     pub undo_stack: Vec<UndoSnapshot>,
     pub redo_stack: Vec<UndoSnapshot>,
-    pub base_snapshot: Option<UndoSnapshot>,
     pub last_edit_time: Option<Instant>,
     pub request_cursor_sync: bool,
 }
 
 impl HistoryState {
-    pub fn push_undo(&mut self, text: String, line: usize, col: usize) {
+    fn push_undo_snapshot(&mut self, snapshot: UndoSnapshot) {
         if let Some(last) = self.undo_stack.last() {
-            if last.text == text {
+            if last.text == snapshot.text {
                 return;
             }
         }
-        self.undo_stack.push(UndoSnapshot {
+        self.undo_stack.push(snapshot);
+        if self.undo_stack.len() > MAX_HISTORY_STEPS {
+            self.undo_stack.remove(0);
+        }
+    }
+
+    pub fn push_undo(&mut self, text: String, line: usize, col: usize) {
+        self.push_undo_snapshot(UndoSnapshot {
             text,
             cursor_line: line,
             cursor_col: col,
         });
-        if self.undo_stack.len() > 300 {
-            self.undo_stack.remove(0);
-        }
         self.redo_stack.clear();
-        self.last_edit_time = Some(Instant::now());
+        self.last_edit_time = None;
+    }
+
+    pub fn record_typing_edit(&mut self, text_before: String, line_before: usize, col_before: usize) {
+        self.record_typing_edit_at(text_before, line_before, col_before, Instant::now());
+    }
+
+    pub fn record_typing_edit_at(
+        &mut self,
+        text_before: String,
+        line_before: usize,
+        col_before: usize,
+        now: Instant,
+    ) {
+        let within_group = self
+            .last_edit_time
+            .is_some_and(|t| now.saturating_duration_since(t).as_millis() <= TYPING_GROUP_MS);
+
+        if !within_group {
+            self.push_undo_snapshot(UndoSnapshot {
+                text: text_before,
+                cursor_line: line_before,
+                cursor_col: col_before,
+            });
+        }
+
+        self.redo_stack.clear();
+        self.last_edit_time = Some(now);
     }
 
     pub fn undo(&mut self, current_text: &str, cur_line: usize, cur_col: usize) -> Option<UndoSnapshot> {
-        if let Some(base) = self.base_snapshot.take() {
-            if base.text != current_text {
-                self.redo_stack.push(UndoSnapshot {
-                    text: current_text.to_string(),
-                    cursor_line: cur_line,
-                    cursor_col: cur_col,
-                });
-                self.request_cursor_sync = true;
-                self.last_edit_time = Some(Instant::now());
-                return Some(base);
-            }
-        }
         let prev = self.undo_stack.pop()?;
         self.redo_stack.push(UndoSnapshot {
             text: current_text.to_string(),
             cursor_line: cur_line,
             cursor_col: cur_col,
         });
-        self.base_snapshot = None;
+        if self.redo_stack.len() > MAX_HISTORY_STEPS {
+            self.redo_stack.remove(0);
+        }
         self.request_cursor_sync = true;
-        self.last_edit_time = Some(Instant::now());
+        self.last_edit_time = None;
         Some(prev)
     }
 
     pub fn redo(&mut self, current_text: &str, cur_line: usize, cur_col: usize) -> Option<UndoSnapshot> {
         let next = self.redo_stack.pop()?;
-        self.undo_stack.push(UndoSnapshot {
+        self.push_undo_snapshot(UndoSnapshot {
             text: current_text.to_string(),
             cursor_line: cur_line,
             cursor_col: cur_col,
         });
-        self.base_snapshot = None;
         self.request_cursor_sync = true;
-        self.last_edit_time = Some(Instant::now());
+        self.last_edit_time = None;
         Some(next)
     }
 
     pub fn clear(&mut self) {
         self.undo_stack.clear();
         self.redo_stack.clear();
-        self.base_snapshot = None;
         self.last_edit_time = None;
         self.request_cursor_sync = false;
     }
@@ -428,7 +449,6 @@ impl SuperLightCoderApp {
 
     pub fn save_undo_snapshot(&mut self) {
         self.history.push_undo(self.text.clone(), self.cursor_line, self.cursor_col);
-        self.history.base_snapshot = None;
     }
 
     pub fn undo(&mut self) {
@@ -453,7 +473,7 @@ impl SuperLightCoderApp {
             if self.find_replace.is_open {
                 self.find_replace.update_matches(&self.text);
             }
-            self.set_status("Refazer (Ctrl+Y)");
+            self.set_status("Refazer (Ctrl+Y / Ctrl+R)");
         }
     }
 
@@ -846,10 +866,22 @@ impl SuperLightCoderApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        ctx.input(|i| {
+        ctx.input_mut(|i| {
             let ctrl = i.modifiers.command || i.modifiers.ctrl;
             let shift = i.modifiers.shift;
             let alt = i.modifiers.alt;
+
+            let consume_cmd = |input: &mut egui::InputState, with_shift: bool, key: egui::Key| -> bool {
+                let cmd_mods = egui::Modifiers {
+                    shift: with_shift,
+                    ..egui::Modifiers::COMMAND
+                };
+                let ctrl_mods = egui::Modifiers {
+                    shift: with_shift,
+                    ..egui::Modifiers::CTRL
+                };
+                input.consume_key(cmd_mods, key) || input.consume_key(ctrl_mods, key)
+            };
 
             // Ctrl + N: Novo
             if ctrl && !shift && !alt && i.key_pressed(egui::Key::N) {
@@ -870,14 +902,15 @@ impl SuperLightCoderApp {
                 self.save_file();
             }
 
-            // Ctrl + Z: Desfazer
-            if ctrl && !shift && !alt && i.key_pressed(egui::Key::Z) {
+            // Ctrl + Z: Desfazer (consome a tecla antes do TextEdit)
+            if consume_cmd(i, false, egui::Key::Z) {
                 self.undo();
             }
 
-            // Ctrl + Y ou Ctrl + Shift + Z: Refazer
-            if (ctrl && !shift && !alt && i.key_pressed(egui::Key::Y))
-                || (ctrl && shift && !alt && i.key_pressed(egui::Key::Z))
+            // Ctrl + Y, Ctrl + R ou Ctrl + Shift + Z: Refazer (consome a tecla antes do TextEdit)
+            if consume_cmd(i, false, egui::Key::Y)
+                || consume_cmd(i, false, egui::Key::R)
+                || consume_cmd(i, true, egui::Key::Z)
             {
                 self.redo();
             }
@@ -1113,10 +1146,12 @@ impl SuperLightCoderApp {
                                     .on_hover_text("Substituir ocorrência atual")
                                     .clicked()
                                 {
-                                    self.save_undo_snapshot();
-                                    if self.find_replace.replace_current(&mut self.text) {
-                                        self.is_modified = true;
-                                        jump_to_match = true;
+                                    if !self.find_replace.matches.is_empty() {
+                                        self.save_undo_snapshot();
+                                        if self.find_replace.replace_current(&mut self.text) {
+                                            self.is_modified = true;
+                                            jump_to_match = true;
+                                        }
                                     }
                                 }
 
@@ -1125,11 +1160,13 @@ impl SuperLightCoderApp {
                                     .on_hover_text("Substituir todas as ocorrências")
                                     .clicked()
                                 {
-                                    self.save_undo_snapshot();
-                                    let count = self.find_replace.replace_all(&mut self.text);
-                                    if count > 0 {
-                                        self.is_modified = true;
-                                        self.set_status(format!("{} ocorrência(s) substituída(s)", count));
+                                    if !self.find_replace.matches.is_empty() {
+                                        self.save_undo_snapshot();
+                                        let count = self.find_replace.replace_all(&mut self.text);
+                                        if count > 0 {
+                                            self.is_modified = true;
+                                            self.set_status(format!("{} ocorrência(s) substituída(s)", count));
+                                        }
                                     }
                                 }
                             });
@@ -1443,7 +1480,7 @@ impl SuperLightCoderApp {
                                         ui.label("Desfazer");
                                         ui.end_row();
 
-                                        ui.label(egui::RichText::new("Ctrl + Y / Ctrl + Shift + Z").strong());
+                                        ui.label(egui::RichText::new("Ctrl + Y / Ctrl + R / Ctrl + Shift + Z").strong());
                                         ui.label("Refazer");
                                         ui.end_row();
 
@@ -2166,14 +2203,11 @@ impl eframe::App for SuperLightCoderApp {
                             let text_before_edit = self.text.clone();
                             let line_before_edit = self.cursor_line;
                             let col_before_edit = self.cursor_col;
-
-                            if self.history.base_snapshot.is_none() {
-                                self.history.base_snapshot = Some(UndoSnapshot {
-                                    text: text_before_edit.clone(),
-                                    cursor_line: line_before_edit,
-                                    cursor_col: col_before_edit,
-                                });
-                            }
+                            let had_paste = ctx.input(|i| {
+                                i.events
+                                    .iter()
+                                    .any(|e| matches!(e, egui::Event::Paste(_)))
+                            });
 
                             let mut text_edit = egui::TextEdit::multiline(&mut self.text)
                                 .id(editor_id)
@@ -2410,24 +2444,10 @@ impl eframe::App for SuperLightCoderApp {
 
                             if output.response.changed() && self.text != text_before_edit {
                                 self.is_modified = true;
-                                let now = std::time::Instant::now();
-                                let should_commit = if let Some(last_time) = self.history.last_edit_time {
-                                    now.duration_since(last_time).as_millis() > 500
+                                if had_paste {
+                                    self.history.push_undo(text_before_edit, line_before_edit, col_before_edit);
                                 } else {
-                                    false
-                                };
-                                if should_commit {
-                                    if let Some(base) = self.history.base_snapshot.take() {
-                                        self.history.push_undo(base.text, base.cursor_line, base.cursor_col);
-                                    }
-                                }
-                                self.history.last_edit_time = Some(now);
-                                if self.history.base_snapshot.is_none() {
-                                    self.history.base_snapshot = Some(UndoSnapshot {
-                                        text: text_before_edit,
-                                        cursor_line: line_before_edit,
-                                        cursor_col: col_before_edit,
-                                    });
+                                    self.history.record_typing_edit(text_before_edit, line_before_edit, col_before_edit);
                                 }
                                 if self.find_replace.is_open {
                                     self.find_replace.update_matches(&self.text);
@@ -2511,5 +2531,109 @@ fn galley_col_from_x(galley: &egui::Galley, line: usize, rel: egui::Vec2, char_w
     } else {
         let cur = galley.cursor_from_pos(egui::vec2(rel.x.max(0.0), rel.y));
         calculate_line_col(text, cur.ccursor.index).1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn multiple_undo_and_redo_five_steps() {
+        let mut history = HistoryState::default();
+        let mut text = String::from("v0");
+        let mut line = 1;
+        let mut col = 3;
+
+        for step in 1..=5 {
+            history.push_undo(text.clone(), line, col);
+            text = format!("v{}", step);
+            line = step + 1;
+            col = step + 2;
+        }
+
+        assert_eq!(history.undo_stack.len(), 5);
+
+        for expected in (0..=4).rev() {
+            let snap = history.undo(&text, line, col).expect("expected undo snapshot");
+            text = snap.text;
+            line = snap.cursor_line;
+            col = snap.cursor_col;
+            assert_eq!(text, format!("v{}", expected));
+        }
+
+        assert!(history.undo(&text, line, col).is_none());
+        assert_eq!(history.redo_stack.len(), 5);
+
+        for expected in 1..=5 {
+            let snap = history.redo(&text, line, col).expect("expected redo snapshot");
+            text = snap.text;
+            line = snap.cursor_line;
+            col = snap.cursor_col;
+            assert_eq!(text, format!("v{}", expected));
+            assert_eq!(line, expected + 1);
+            assert_eq!(col, expected + 2);
+        }
+
+        assert!(history.redo(&text, line, col).is_none());
+    }
+
+    #[test]
+    fn new_edit_after_undo_clears_redo() {
+        let mut history = HistoryState::default();
+        let mut text = String::from("a");
+
+        history.push_undo(text.clone(), 1, 2);
+        text = String::from("ab");
+        history.push_undo(text.clone(), 1, 3);
+        text = String::from("abc");
+
+        let snap = history.undo(&text, 1, 4).unwrap();
+        text = snap.text;
+        assert_eq!(text, "ab");
+        assert_eq!(history.redo_stack.len(), 1);
+
+        history.push_undo(text.clone(), 1, 3);
+        text = String::from("abX");
+        assert!(history.redo_stack.is_empty());
+        assert!(history.redo(&text, 1, 4).is_none());
+    }
+
+    #[test]
+    fn typing_groups_within_500ms_and_splits_after_pause() {
+        let mut history = HistoryState::default();
+        let t0 = Instant::now();
+
+        // First burst: "a", "ab", "abc" within 500ms -> 1 undo step ("")
+        history.record_typing_edit_at(String::from(""), 1, 1, t0);
+        history.record_typing_edit_at(String::from("a"), 1, 2, t0 + Duration::from_millis(100));
+        history.record_typing_edit_at(String::from("ab"), 1, 3, t0 + Duration::from_millis(250));
+        assert_eq!(history.undo_stack.len(), 1);
+
+        // Pause > 500ms, then "abcd" -> 2nd undo step ("abc")
+        history.record_typing_edit_at(String::from("abc"), 1, 4, t0 + Duration::from_millis(900));
+        assert_eq!(history.undo_stack.len(), 2);
+
+        let s1 = history.undo("abcd", 1, 5).unwrap();
+        assert_eq!(s1.text, "abc");
+        let s2 = history.undo(&s1.text, s1.cursor_line, s1.cursor_col).unwrap();
+        assert_eq!(s2.text, "");
+        assert!(history.undo(&s2.text, s2.cursor_line, s2.cursor_col).is_none());
+    }
+
+    #[test]
+    fn history_respects_max_1000_steps_and_clear() {
+        let mut history = HistoryState::default();
+        for i in 0..1050 {
+            history.push_undo(format!("step_{}", i), 1, 1);
+        }
+        assert_eq!(history.undo_stack.len(), MAX_HISTORY_STEPS);
+        assert_eq!(history.undo_stack.first().unwrap().text, "step_50");
+
+        history.clear();
+        assert!(history.undo_stack.is_empty());
+        assert!(history.redo_stack.is_empty());
+        assert!(history.last_edit_time.is_none());
     }
 }
